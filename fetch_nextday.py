@@ -35,6 +35,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from fractions import Fraction
 from datetime import date, datetime
 from pathlib import Path
 
@@ -154,7 +155,17 @@ def as_of_of(payload):
         v = (payload.get("as_of") or {}).get(sec)
         if v:
             return v
-    return None
+    # 2026-10-28夜から取得元のページに「◯時点」の表記が無くなった。各行の更新時刻の最も遅いものを時点とする
+    saved = date.fromisoformat(payload["date"])
+    times = []
+    for rows in (payload.get("sections") or {}).values():
+        for s in rows:
+            m = re.fullmatch(r"(\d{1,2})/(\d{1,2}) (\d{2}:\d{2})", (s.get("price_time") or "").strip())
+            if m:
+                mo, d = int(m.group(1)), int(m.group(2))
+                y = saved.year - (1 if (mo, d) > (saved.month, saved.day) else 0)   # 年またぎ
+                times.append(f"{y}-{mo:02d}-{d:02d} {m.group(3)}")
+    return max(times) if times else None
 
 
 def classify(as_of: str):
@@ -174,6 +185,18 @@ def classify(as_of: str):
     if minutes < SESSION_OPEN_MIN:
         return f"prev:{d}", "final"
     return None, None
+
+
+def split_factor(pts, pct, base_close):
+    """日足を、PTS価格を記録した当時の値段の単位に戻す倍率。
+
+    株探の日足は後の株式分割・併合をさかのぼって調整した値だが、PTS価格は当時のまま。
+    PTSの騰落率は基準日終値に対するものなので、当時の終値 = PTS価格 / (1+騰落率) と逆算して比べる。
+    """
+    if not pts or pct is None or not base_close or pct <= -100:
+        return 1.0
+    k = pts / (1 + pct / 100) / base_close
+    return 1.0 if 0.9 < k < 1.1 else float(Fraction(k).limit_denominator(20))
 
 
 def main():
@@ -263,12 +286,18 @@ def main():
                     cached.update({d: v for d, v in bars.items() if d >= cutoff})
 
                 if kubun_stale(kubun_cache.get(code)):
-                    kubun_cache[code] = {"v": fetch_kubun(code), "at": today}
+                    # 上場廃止などで取れなくなったら、最後に分かっていた区分を残す
+                    old = (kubun_cache.get(code) or {}).get("v", "")
+                    kubun_cache[code] = {"v": fetch_kubun(code) or old, "at": today}
                     fetched += 1
                     time.sleep(SLEEP)
 
                 ohlc = cached.get(nxt)
                 base_ohlc = cached.get(base)
+                k = split_factor(pnum(s["price"]), pnum(s["change_pct"]), base_ohlc and base_ohlc[3])
+                if k != 1:
+                    ohlc = ohlc and [round(v * k, 1) for v in ohlc]
+                    base_ohlc = [round(v * k, 1) for v in base_ohlc]
                 rows.append({
                     "sec": sec,
                     "rank": int(s["rank"]),
